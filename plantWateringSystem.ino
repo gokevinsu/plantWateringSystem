@@ -3,6 +3,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include <BLEDescriptor.h>
 
 const uint8_t triggerPin = 5;
 const uint8_t echoPin = 6;
@@ -164,9 +165,16 @@ class WaterNowCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
-BLECharacteristic *addNotifyChar(BLEService *service, const char *uuid, uint32_t props) {
+void addUserDescription(BLECharacteristic *characteristic, const char *name) {
+  BLEDescriptor *description = new BLEDescriptor(BLEUUID((uint16_t)0x2901));
+  description->setValue(String(name));
+  characteristic->addDescriptor(description);
+}
+
+BLECharacteristic *addNotifyChar(BLEService *service, const char *uuid, const char *name, uint32_t props) {
   BLECharacteristic *c = service->createCharacteristic(uuid, props);
   c->addDescriptor(new BLE2902());  // lets the phone subscribe to notifications
+  addUserDescription(c, name);
   return c;
 }
 
@@ -178,27 +186,31 @@ void setupBLE() {
   // 7 characteristics need more attribute handles than the default 15.
   BLEService *service = bleServer->createService(BLEUUID(SERVICE_UUID), 32);
 
-  moistureChar = addNotifyChar(service, MOISTURE_UUID,
+  moistureChar = addNotifyChar(service, MOISTURE_UUID, "Soil Moisture",
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-  reservoirChar = addNotifyChar(service, RESERVOIR_UUID,
+  reservoirChar = addNotifyChar(service, RESERVOIR_UUID, "Reservoir",
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-  statusChar = addNotifyChar(service, STATUS_UUID,
+  statusChar = addNotifyChar(service, STATUS_UUID, "Status",
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
 
   pumpSpeedChar = service->createCharacteristic(PUMP_SPEED_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  addUserDescription(pumpSpeedChar, "Pump Speed");
   pumpSpeedChar->setCallbacks(new PumpSpeedCallbacks());
 
   pumpDurationChar = service->createCharacteristic(PUMP_DURATION_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  addUserDescription(pumpDurationChar, "Pump Duration");
   pumpDurationChar->setCallbacks(new PumpDurationCallbacks());
 
   thresholdChar = service->createCharacteristic(THRESHOLD_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  addUserDescription(thresholdChar, "Moisture Threshold");
   thresholdChar->setCallbacks(new ThresholdCallbacks());
 
   waterNowChar = service->createCharacteristic(WATER_NOW_UUID,
       BLECharacteristic::PROPERTY_WRITE);
+  addUserDescription(waterNowChar, "Water Now");
   waterNowChar->setCallbacks(new WaterNowCallbacks());
 
   // Initial values so reads return something meaningful right away.
