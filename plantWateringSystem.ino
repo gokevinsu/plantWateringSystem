@@ -21,10 +21,8 @@ bool resevoirEmpty = false;
 // Settings that the phone app can change. They are written from the BLE task
 // and read in loop(), so they are marked volatile.
 volatile int moistureThreshold = 30;
-volatile int pumpSpeed = 0;      // 0-4095 (12-bit PWM)
 volatile int pumpDuration = 0;   // milliseconds
 
-const int maxPumpSpeed = 4095;
 const int maxPumpDuration = 30000;  // safety cap: 30 s per watering
 
 // Flags set by BLE callbacks and handled in loop(). Callbacks run in the BLE
@@ -39,7 +37,6 @@ volatile bool deviceConnected = false;
 #define SERVICE_UUID         "772e2d6a-d0e6-4956-8be1-19c399f2ec58"
 #define MOISTURE_UUID        "e3b68641-406e-4f5f-9073-bc6bfaa8f5c1"  // read, notify: uint8 percent
 #define RESERVOIR_UUID       "e3518104-13de-4e01-8aad-20cbe0c47ebb"  // read, notify: [uint8 percent, uint8 empty]
-#define PUMP_SPEED_UUID      "17fe0d80-887b-4e3a-b1b4-7c23538ec179"  // read, write: uint16 LE, 0-4095
 #define PUMP_DURATION_UUID   "fc46f71f-5344-4181-92f1-68b115aaf85d"  // read, write: uint32 LE, ms
 #define THRESHOLD_UUID       "a1800d6a-251c-4669-a292-e808e0340ed3"  // read, write: uint8 percent
 #define WATER_NOW_UUID       "c8f1c636-e025-4a59-9489-f47e2c658d7d"  // write: any byte
@@ -48,7 +45,6 @@ volatile bool deviceConnected = false;
 BLEServer *bleServer = nullptr;
 BLECharacteristic *moistureChar = nullptr;
 BLECharacteristic *reservoirChar = nullptr;
-BLECharacteristic *pumpSpeedChar = nullptr;
 BLECharacteristic *pumpDurationChar = nullptr;
 BLECharacteristic *thresholdChar = nullptr;
 BLECharacteristic *waterNowChar = nullptr;
@@ -61,7 +57,6 @@ bool lastSentEmpty = false;
 void savePumpSettings() {
   Preferences preferences;
   preferences.begin("pumpSettings", false);
-  preferences.putInt("speed", pumpSpeed);
   preferences.putInt("duration", pumpDuration);
   preferences.putInt("threshold", moistureThreshold);
   preferences.end();
@@ -70,18 +65,12 @@ void savePumpSettings() {
 void loadPumpSettings() {
   Preferences preferences;
   preferences.begin("pumpSettings", false);
-  pumpSpeed = preferences.getInt("speed", 0);
-  pumpDuration = preferences.getInt("duration", 0);
-  moistureThreshold = preferences.getInt("threshold", 30);
+  pumpDuration = preferences.getInt("duration", 3000);
+  moistureThreshold = preferences.getInt("threshold", 20);
   preferences.end();
 }
 
 // ---- Little-endian helpers ----
-void setUint16(BLECharacteristic *c, uint16_t v) {
-  uint8_t buf[2] = { (uint8_t)(v & 0xFF), (uint8_t)(v >> 8) };
-  c->setValue(buf, sizeof(buf));
-}
-
 void setUint32(BLECharacteristic *c, uint32_t v) {
   uint8_t buf[4] = { (uint8_t)(v & 0xFF), (uint8_t)(v >> 8),
                      (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
@@ -107,11 +96,11 @@ bool readUint(BLECharacteristic *c, uint32_t &out) {
 
 // Prints a status line and pushes it to the app. Repeats of the same message
 // (e.g. "reservoir is empty" every loop) are only notified once.
-const char *lastStatus = nullptr;
+String lastStatus;
 
 void sendStatus(const char *msg) {
   Serial.println(msg);
-  if (statusChar == nullptr || msg == lastStatus) return;
+  if (statusChar == nullptr || lastStatus == msg) return;
   lastStatus = msg;
   statusChar->setValue((uint8_t *)msg, strlen(msg));
   if (deviceConnected) statusChar->notify();
@@ -126,16 +115,6 @@ class ServerCallbacks : public BLEServerCallbacks {
     deviceConnected = false;
     // Advertising stops when a phone connects; restart it so the app can reconnect.
     server->startAdvertising();
-  }
-};
-
-class PumpSpeedCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *c) override {
-    uint32_t v;
-    if (!readUint(c, v)) return;
-    pumpSpeed = (int)min(v, (uint32_t)maxPumpSpeed);
-    setUint16(c, pumpSpeed);  // echo back the clamped value
-    settingsDirty = true;
   }
 };
 
@@ -183,7 +162,7 @@ void setupBLE() {
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new ServerCallbacks());
 
-  // 7 characteristics need more attribute handles than the default 15.
+  // Characteristics and descriptors need more handles than the default 15.
   BLEService *service = bleServer->createService(BLEUUID(SERVICE_UUID), 32);
 
   moistureChar = addNotifyChar(service, MOISTURE_UUID, "Soil Moisture",
@@ -192,11 +171,6 @@ void setupBLE() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   statusChar = addNotifyChar(service, STATUS_UUID, "Status",
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-
-  pumpSpeedChar = service->createCharacteristic(PUMP_SPEED_UUID,
-      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
-  addUserDescription(pumpSpeedChar, "Pump Speed");
-  pumpSpeedChar->setCallbacks(new PumpSpeedCallbacks());
 
   pumpDurationChar = service->createCharacteristic(PUMP_DURATION_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
@@ -217,7 +191,6 @@ void setupBLE() {
   setUint8(moistureChar, 0);
   uint8_t res[2] = { 0, 0 };
   reservoirChar->setValue(res, sizeof(res));
-  setUint16(pumpSpeedChar, pumpSpeed);
   setUint32(pumpDurationChar, pumpDuration);
   setUint8(thresholdChar, moistureThreshold);
   const char *ready = "ready";
@@ -233,9 +206,9 @@ void setupBLE() {
 }
 
 void runPump() {
-  ledcWrite(pumpPin, pumpSpeed);
+  digitalWrite(pumpPin, HIGH);
   delay(pumpDuration);
-  ledcWrite(pumpPin, 0);
+  digitalWrite(pumpPin, LOW);
 }
 
 void publishSensorValues() {
@@ -259,7 +232,8 @@ void setup() {
   pinMode(triggerPin, OUTPUT);
   pinMode(echoPin, INPUT);
   pinMode(soilMoisturePin, INPUT);
-  ledcAttach(pumpPin, 500, 12);
+  pinMode(pumpPin, OUTPUT);
+  digitalWrite(pumpPin, LOW);
   setupBLE();
 }
 
@@ -267,8 +241,8 @@ void loop() {
   if (settingsDirty) {
     settingsDirty = false;
     savePumpSettings();
-    Serial.printf("Settings saved: speed=%d duration=%dms threshold=%d%%\n",
-                  pumpSpeed, pumpDuration, moistureThreshold);
+    Serial.printf("Settings saved: duration=%dms threshold=%d%%\n",
+                  pumpDuration, moistureThreshold);
   }
 
   unsigned long sum = 0;
