@@ -94,13 +94,14 @@ bool readUint(BLECharacteristic *c, uint32_t &out) {
   return true;
 }
 
-// Prints a status line and pushes it to the app. Repeats of the same message
-// (e.g. "reservoir is empty" every loop) are only notified once.
+// Prints a status line and pushes it to the app. With dedupe, repeats of the
+// same message (e.g. "reservoir is empty" every loop) are only notified once.
+// Pump events pass dedupe=false so every watering reaches the app's history.
 String lastStatus;
 
-void sendStatus(const char *msg) {
+void sendStatus(const char *msg, bool dedupe = true) {
   Serial.println(msg);
-  if (statusChar == nullptr || lastStatus == msg) return;
+  if (statusChar == nullptr || (dedupe && lastStatus == msg)) return;
   lastStatus = msg;
   statusChar->setValue((uint8_t *)msg, strlen(msg));
   if (deviceConnected) statusChar->notify();
@@ -159,6 +160,9 @@ BLECharacteristic *addNotifyChar(BLEService *service, const char *uuid, const ch
 
 void setupBLE() {
   BLEDevice::init(DEVICE_NAME);
+  // Default BLE packets carry only 20 bytes, which cuts off status messages.
+  // Allow larger packets; the phone app requests the same size on connect.
+  BLEDevice::setMTU(185);
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new ServerCallbacks());
 
@@ -283,14 +287,14 @@ void loop() {
     if (resevoirEmpty) {
       sendStatus("Manual watering refused: reservoir is empty.");
     } else {
-      sendStatus("Manual watering: pump on.");
+      sendStatus("Manual watering: pump on.", false);
       runPump();
       sendStatus("Manual watering: done.");
     }
   }
 
   if(moisturePercent < moistureThreshold && !resevoirEmpty) {
-    sendStatus("Soil is dry. Activating pump.");
+    sendStatus("Soil is dry. Activating pump.", false);
     runPump();
   }
   if (moisturePercent < moistureThreshold && resevoirEmpty) {
