@@ -24,6 +24,13 @@ object PlantUuids {
     /** read, notify: UTF-8 text */
     val STATUS: UUID = UUID.fromString("0a7c8a2f-309f-4aea-b357-2a43a49ca312")
 
+    /** write: uint32 little-endian Unix time in seconds (UTC), sent on every connect */
+    val TIME: UUID = UUID.fromString("700558aa-c4d5-4b81-9b21-e2fc0b396f95")
+    /** write: [uint32 fromSeq, uint8 maxRecords]; read: [uint32 logId] + 20-byte records */
+    val HISTORY: UUID = UUID.fromString("29f59b4c-20ac-4315-ad3b-5d6cc07f5a34")
+    /** read, notify: uint32 seq of the newest watering record */
+    val HISTORY_SEQ: UUID = UUID.fromString("068a1b10-07bb-4288-9267-9622d23dd19d")
+
     /** Standard Client Characteristic Configuration descriptor (turns notifications on/off). */
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 }

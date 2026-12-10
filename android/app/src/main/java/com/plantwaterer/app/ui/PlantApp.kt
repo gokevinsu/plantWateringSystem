@@ -269,15 +269,15 @@ private fun WateringHistoryDialog(events: List<WateringEvent>, onDismiss: () -> 
         title = { Text("Watering history") },
         text = {
             if (events.isEmpty()) {
-                Text("No waterings yet. Only waterings that happen while the app is connected are recorded.")
+                Text("No waterings recorded yet. The plant waterer keeps its own log, so waterings show up here the next time the app connects.")
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(events) { event ->
-                        val time = Instant.ofEpochMilli(event.timeMillis)
-                            .atZone(ZoneId.systemDefault())
-                            .format(historyTimeFormat)
+                        val time = event.timeMillis?.let {
+                            Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).format(historyTimeFormat)
+                        } ?: "Time unknown (plant waterer had restarted)"
                         val kind = if (event.manual) "Manual" else "Automatic"
-                        val length = event.durationMs?.let { " · %.1f s".format(it / 1000f) } ?: ""
+                        val length = " · %.1f s".format(event.durationMs / 1000f)
                         Column {
                             Text(time, style = MaterialTheme.typography.bodyMedium)
                             Text(

@@ -39,9 +39,6 @@ enum class ConnectionState { Disconnected, Connecting, Connected }
 
 data class FoundDevice(val address: String, val name: String?, val rssi: Int)
 
-/** One time the pump ran. [timeMillis] is when the phone received the event (the ESP32 has no clock). */
-data class WateringEvent(val timeMillis: Long, val manual: Boolean, val durationMs: Int?)
-
 data class PlantState(
     val connection: ConnectionState = ConnectionState.Disconnected,
     val deviceName: String? = null,
@@ -52,7 +49,7 @@ data class PlantState(
     val pumpDurationMs: Int? = null,
     val wateringDelayMinutes: Int? = null,
     val threshold: Int? = null,
-    /** Waterings seen while connected, newest first. Kept in memory only. */
+    /** Waterings downloaded from the ESP32, newest first. Saved on the phone. */
     val wateringLog: List<WateringEvent> = emptyList(),
     val error: String? = null,
 )
@@ -86,6 +83,15 @@ class PlantBleClient(context: Context) {
 
     @Volatile private var gatt: BluetoothGatt? = null
     private var scanTimeout: Job? = null
+
+    private val historyStore = WateringHistoryStore(appContext)
+    private val historyMutex = Mutex()
+    private var history = historyStore.load()  // guarded by historyMutex after init
+    @Volatile private var mtu = 23
+
+    init {
+        _state.update { it.copy(wateringLog = history.events) }
+    }
 
     private val opMutex = Mutex()
     @Volatile private var pendingOp: CompletableDeferred<ByteArray?>? = null
@@ -152,6 +158,7 @@ class PlantBleClient(context: Context) {
             lastAddress = address,
             wateringLog = _state.value.wateringLog,
         )
+        mtu = 23
         gatt = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
@@ -266,7 +273,13 @@ class PlantBleClient(context: Context) {
             return
         }
         try {
-            for (uuid in listOf(PlantUuids.MOISTURE, PlantUuids.RESERVOIR, PlantUuids.STATUS)) {
+            // Give the ESP32 the time first so it can date waterings (it has no clock).
+            service.getCharacteristic(PlantUuids.TIME)?.let { c ->
+                runOp { writeCharacteristic(g, c, leBytes(System.currentTimeMillis() / 1000, 4)) }
+            }
+            for (uuid in listOf(
+                PlantUuids.MOISTURE, PlantUuids.RESERVOIR, PlantUuids.STATUS, PlantUuids.HISTORY_SEQ,
+            )) {
                 service.getCharacteristic(uuid)?.let { enableNotifications(g, it) }
             }
             // STATUS isn't read here: its stored value is an old message, not a new event.
@@ -281,7 +294,62 @@ class PlantBleClient(context: Context) {
         } catch (e: Exception) {
             reportError("Setup failed: ${e.message}")
             disconnect()
+            return
         }
+        syncHistorySafely(g)
+    }
+
+    private suspend fun syncHistorySafely(g: BluetoothGatt) {
+        try {
+            syncHistory(g)
+        } catch (e: Exception) {
+            reportError("Couldn't download watering history: ${e.message}")
+        }
+    }
+
+    /**
+     * Downloads waterings the phone hasn't seen yet and saves them. The ESP32
+     * returns a few records per read; keep reading until a read has none.
+     */
+    private suspend fun syncHistory(g: BluetoothGatt) = historyMutex.withLock {
+        // Older firmware without the history characteristic: nothing to do.
+        val c = g.getService(PlantUuids.SERVICE)?.getCharacteristic(PlantUuids.HISTORY) ?: return@withLock
+        // Keep each read within one packet: ATT header (3) + logId (4) + records.
+        val perRead = ((mtu - 3 - WateringRecordFormat.HEADER_SIZE) / WateringRecordFormat.SIZE)
+            .coerceIn(1, WateringRecordFormat.MAX_PER_READ)
+
+        var logId = history.logId
+        var from = history.lastSeq + 1
+        var restarted = false
+        val fresh = mutableListOf<WateringEvent>()
+        while (true) {
+            runOp { writeCharacteristic(g, c, leBytes(from, 4) + byteArrayOf(perRead.toByte())) }
+            val data = runOp { g.readCharacteristic(c) } ?: break
+            if (data.size < WateringRecordFormat.HEADER_SIZE) break
+            val deviceLogId = data.copyOfRange(0, 4).leUInt()
+            if (deviceLogId != logId) {
+                if (restarted) break
+                // A different log (first sync, or the ESP32's flash was wiped):
+                // start from its first record. Old events stay in the history.
+                logId = deviceLogId
+                from = 1
+                restarted = true
+                fresh.clear()
+                continue
+            }
+            val records = WateringRecordFormat.parse(logId, data, WateringRecordFormat.HEADER_SIZE)
+            if (records.isEmpty()) break
+            fresh += records
+            from = records.last().seq + 1
+        }
+
+        if (fresh.isEmpty() && logId == history.logId) return@withLock
+        val merged = (fresh.asReversed() + history.events)
+            .distinctBy { it.logId to it.seq }
+            .take(MAX_SAVED_EVENTS)
+        history = WateringHistory(logId = logId, lastSeq = from - 1, events = merged)
+        historyStore.save(history)
+        _state.update { it.copy(wateringLog = merged) }
     }
 
     private fun handleValue(uuid: UUID, v: ByteArray) {
@@ -301,20 +369,8 @@ class PlantBleClient(context: Context) {
             PlantUuids.WATERING_DELAY ->
                 _state.update { it.copy(wateringDelayMinutes = v.leUInt().toInt()) }
             PlantUuids.THRESHOLD -> _state.update { it.copy(threshold = v.leUInt().toInt()) }
-            PlantUuids.STATUS -> {
-                // Only pump runs go in the history. Prefixes are kept under 20
-                // bytes so they still match if the MTU stays at the default.
-                val text = String(v, Charsets.UTF_8)
-                val manual = when {
-                    text.startsWith("Manual watering: pum") -> true
-                    text.startsWith("Soil is dry. Activat") -> false
-                    else -> return
-                }
-                _state.update {
-                    val event = WateringEvent(System.currentTimeMillis(), manual, it.pumpDurationMs)
-                    it.copy(wateringLog = (listOf(event) + it.wateringLog).take(200))
-                }
-            }
+            // A new watering was recorded on the ESP32: fetch it.
+            PlantUuids.HISTORY_SEQ -> gatt?.let { g -> scope.launch { syncHistorySafely(g) } }
         }
     }
 
@@ -341,6 +397,7 @@ class PlantBleClient(context: Context) {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) this@PlantBleClient.mtu = mtu
             g.discoverServices()
         }
 
@@ -384,5 +441,9 @@ class PlantBleClient(context: Context) {
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) =
             finishOp(null, status, "Subscribe")
+    }
+
+    private companion object {
+        const val MAX_SAVED_EVENTS = 1000
     }
 }

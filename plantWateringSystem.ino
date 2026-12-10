@@ -46,6 +46,9 @@ bool hasWatered = false;
 #define THRESHOLD_UUID       "a1800d6a-251c-4669-a292-e808e0340ed3"  // read, write: uint8 percent
 #define WATER_NOW_UUID       "c8f1c636-e025-4a59-9489-f47e2c658d7d"  // write: any byte
 #define STATUS_UUID          "0a7c8a2f-309f-4aea-b357-2a43a49ca312"  // read, notify: UTF-8 text
+#define TIME_UUID            "700558aa-c4d5-4b81-9b21-e2fc0b396f95"  // write: uint32 LE, Unix time (s, UTC)
+#define HISTORY_UUID         "29f59b4c-20ac-4315-ad3b-5d6cc07f5a34"  // write: [uint32 fromSeq, uint8 max]; read: [uint32 logId] + records
+#define HISTORY_SEQ_UUID     "068a1b10-07bb-4288-9267-9622d23dd19d"  // read, notify: uint32 seq of newest record
 
 BLEServer *bleServer = nullptr;
 BLECharacteristic *moistureChar = nullptr;
@@ -55,6 +58,9 @@ BLECharacteristic *wateringDelayChar = nullptr;
 BLECharacteristic *thresholdChar = nullptr;
 BLECharacteristic *waterNowChar = nullptr;
 BLECharacteristic *statusChar = nullptr;
+BLECharacteristic *timeChar = nullptr;
+BLECharacteristic *historyChar = nullptr;
+BLECharacteristic *historySeqChar = nullptr;
 
 int lastSentMoisture = -1;
 int lastSentReservoir = -1;
@@ -115,6 +121,115 @@ void sendStatus(const char *msg, bool dedupe = true) {
   if (deviceConnected) statusChar->notify();
 }
 
+// ---- Watering log ----
+// Every pump run is recorded and kept in flash, so the phone app can download
+// the full history even for waterings that happened while it was away.
+//
+// The ESP32 has no real-time clock. The app sends the phone's time on every
+// connect; until then a record's time is unknown (0). When the time arrives,
+// records from earlier in the same power-up get their time filled in from
+// millis(). Records from before a reboot that never got a time stay unknown.
+
+struct __attribute__((packed)) WateringRecord {
+  uint32_t seq;         // 1, 2, 3, ... never reused
+  uint32_t unixTime;    // seconds since 1970 UTC, 0 = unknown
+  uint32_t bootMillis;  // millis() when the pump started
+  uint16_t bootId;      // which power-up it happened in
+  uint16_t durationDs;  // pump run time in tenths of a second
+  uint8_t flags;        // bit 0: manual (Water now)
+  uint8_t reserved[3];
+};
+static_assert(sizeof(WateringRecord) == 20, "app expects 20-byte records");
+
+const int LOG_CAPACITY = 100;
+const uint8_t RECORD_FLAG_MANUAL = 0x01;
+const uint8_t HISTORY_MAX_PER_READ = 8;  // 4 + 8 * 20 = 164 bytes, fits MTU 185
+
+WateringRecord wateringLog[LOG_CAPACITY];  // oldest first
+int logCount = 0;
+uint32_t logNextSeq = 1;
+uint32_t logId = 0;      // random per flash; lets the app notice a wiped log
+uint16_t bootId = 0;
+volatile bool logDirty = false;
+
+bool timeSynced = false;
+uint32_t syncUnixTime = 0;
+uint32_t syncMillis = 0;
+
+// History download cursor, set by the app before reading.
+uint32_t historyFrom = 1;
+uint8_t historyMax = HISTORY_MAX_PER_READ;
+
+// The log is touched by loop() and by BLE callbacks (another task).
+portMUX_TYPE logLock = portMUX_INITIALIZER_UNLOCKED;
+
+void loadLog() {
+  Preferences preferences;
+  preferences.begin("wateringLog", false);
+  logId = preferences.getUInt("id", 0);
+  if (logId == 0) {
+    logId = esp_random() | 1;  // never 0
+    preferences.putUInt("id", logId);
+  }
+  bootId = preferences.getUShort("boot", 0) + 1;
+  preferences.putUShort("boot", bootId);
+  logNextSeq = preferences.getUInt("next", 1);
+  size_t bytes = preferences.getBytesLength("records");
+  if (bytes > 0 && bytes % sizeof(WateringRecord) == 0 && bytes <= sizeof(wateringLog)) {
+    preferences.getBytes("records", wateringLog, bytes);
+    logCount = bytes / sizeof(WateringRecord);
+  }
+  preferences.end();
+  Serial.printf("Watering log: %d records, boot %u\n", logCount, bootId);
+}
+
+void saveLog() {
+  static WateringRecord copy[LOG_CAPACITY];
+  portENTER_CRITICAL(&logLock);
+  int count = logCount;
+  uint32_t next = logNextSeq;
+  memcpy(copy, wateringLog, count * sizeof(WateringRecord));
+  logDirty = false;
+  portEXIT_CRITICAL(&logLock);
+
+  Preferences preferences;
+  preferences.begin("wateringLog", false);
+  preferences.putBytes("records", copy, count * sizeof(WateringRecord));
+  preferences.putUInt("next", next);
+  preferences.end();
+}
+
+uint32_t currentUnixTime() {
+  portENTER_CRITICAL(&logLock);
+  uint32_t t = timeSynced ? syncUnixTime + (millis() - syncMillis) / 1000 : 0;
+  portEXIT_CRITICAL(&logLock);
+  return t;
+}
+
+void recordWatering(bool manual, int durationMs, uint32_t startMillis, uint32_t startUnixTime) {
+  WateringRecord r = {};
+  r.unixTime = startUnixTime;
+  r.bootMillis = startMillis;
+  r.bootId = bootId;
+  r.durationDs = (uint16_t)(durationMs / 100);
+  r.flags = manual ? RECORD_FLAG_MANUAL : 0;
+
+  portENTER_CRITICAL(&logLock);
+  r.seq = logNextSeq++;
+  if (logCount == LOG_CAPACITY) {
+    memmove(&wateringLog[0], &wateringLog[1], (LOG_CAPACITY - 1) * sizeof(WateringRecord));
+    logCount--;
+  }
+  wateringLog[logCount++] = r;
+  portEXIT_CRITICAL(&logLock);
+
+  saveLog();
+  if (historySeqChar != nullptr) {
+    setUint32(historySeqChar, r.seq);
+    if (deviceConnected) historySeqChar->notify();
+  }
+}
+
 // ---- BLE callbacks ----
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *server) override {
@@ -163,6 +278,67 @@ class WaterNowCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+class TimeCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    uint32_t t;
+    if (!readUint(c, t) || t < 1600000000UL) return;  // ignore obviously wrong clocks
+    uint32_t now = millis();
+    portENTER_CRITICAL(&logLock);
+    syncUnixTime = t;
+    syncMillis = now;
+    timeSynced = true;
+    // Fill in the time for waterings earlier in this power-up.
+    for (int i = 0; i < logCount; i++) {
+      WateringRecord &r = wateringLog[i];
+      if (r.unixTime == 0 && r.bootId == bootId) {
+        r.unixTime = t - (now - r.bootMillis) / 1000;
+        logDirty = true;
+      }
+    }
+    portEXIT_CRITICAL(&logLock);
+  }
+};
+
+// The app writes [uint32 fromSeq, uint8 maxRecords], then reads repeatedly.
+// Each read returns [uint32 logId] followed by up to maxRecords records with
+// seq >= fromSeq, and moves the cursor past them. A read with no records means
+// the app has everything.
+class HistoryCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    size_t len = c->getLength();
+    uint8_t *data = c->getData();
+    if (len < 4 || data == nullptr) return;
+    uint32_t from = 0;
+    for (int i = 0; i < 4; i++) from |= ((uint32_t)data[i]) << (8 * i);
+    uint8_t maxRecords = len >= 5 ? data[4] : HISTORY_MAX_PER_READ;
+    if (maxRecords < 1) maxRecords = 1;
+    if (maxRecords > HISTORY_MAX_PER_READ) maxRecords = HISTORY_MAX_PER_READ;
+    portENTER_CRITICAL(&logLock);
+    historyFrom = from;
+    historyMax = maxRecords;
+    portEXIT_CRITICAL(&logLock);
+  }
+
+  void onRead(BLECharacteristic *c) override {
+    uint8_t buf[4 + HISTORY_MAX_PER_READ * sizeof(WateringRecord)];
+    for (int i = 0; i < 4; i++) buf[i] = (uint8_t)(logId >> (8 * i));
+    size_t len = 4;
+    portENTER_CRITICAL(&logLock);
+    int added = 0;
+    uint32_t lastSeq = 0;
+    for (int i = 0; i < logCount && added < historyMax; i++) {
+      if (wateringLog[i].seq < historyFrom) continue;
+      memcpy(buf + len, &wateringLog[i], sizeof(WateringRecord));
+      len += sizeof(WateringRecord);
+      lastSeq = wateringLog[i].seq;
+      added++;
+    }
+    if (added > 0) historyFrom = lastSeq + 1;
+    portEXIT_CRITICAL(&logLock);
+    c->setValue(buf, len);
+  }
+};
+
 void addUserDescription(BLECharacteristic *characteristic, const char *name) {
   BLEDescriptor *description = new BLEDescriptor(BLEUUID((uint16_t)0x2901));
   description->setValue(String(name));
@@ -185,7 +361,7 @@ void setupBLE() {
   bleServer->setCallbacks(new ServerCallbacks());
 
   // Characteristics and descriptors need more handles than the default 15.
-  BLEService *service = bleServer->createService(BLEUUID(SERVICE_UUID), 32);
+  BLEService *service = bleServer->createService(BLEUUID(SERVICE_UUID), 48);
 
   moistureChar = addNotifyChar(service, MOISTURE_UUID, "Soil Moisture",
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
@@ -214,6 +390,18 @@ void setupBLE() {
   addUserDescription(waterNowChar, "Water Now");
   waterNowChar->setCallbacks(new WaterNowCallbacks());
 
+  timeChar = service->createCharacteristic(TIME_UUID, BLECharacteristic::PROPERTY_WRITE);
+  addUserDescription(timeChar, "Current Time");
+  timeChar->setCallbacks(new TimeCallbacks());
+
+  historyChar = service->createCharacteristic(HISTORY_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  addUserDescription(historyChar, "Watering History");
+  historyChar->setCallbacks(new HistoryCallbacks());
+
+  historySeqChar = addNotifyChar(service, HISTORY_SEQ_UUID, "Latest Watering",
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+
   // Initial values so reads return something meaningful right away.
   setUint8(moistureChar, 0);
   uint8_t res[2] = { 0, 0 };
@@ -223,6 +411,7 @@ void setupBLE() {
   setUint8(thresholdChar, moistureThreshold);
   const char *ready = "ready";
   statusChar->setValue((uint8_t *)ready, strlen(ready));
+  setUint32(historySeqChar, logNextSeq - 1);
 
   service->start();
 
@@ -233,12 +422,16 @@ void setupBLE() {
   Serial.println("BLE advertising as " DEVICE_NAME);
 }
 
-void runPump() {
+void runPump(bool manual) {
+  int runMs = pumpDuration;
+  uint32_t startMillis = millis();
+  uint32_t startUnixTime = currentUnixTime();
   digitalWrite(pumpPin, HIGH);
-  delay(pumpDuration);
+  delay(runMs);
   digitalWrite(pumpPin, LOW);
   lastWateringMillis = millis();
   hasWatered = true;
+  recordWatering(manual, runMs, startMillis, startUnixTime);
 }
 
 bool wateringCooldownActive() {
@@ -264,6 +457,7 @@ void publishSensorValues() {
 void setup() {
   Serial.begin(115200);
   loadPumpSettings();
+  loadLog();
   pinMode(triggerPin, OUTPUT);
   pinMode(echoPin, INPUT);
   pinMode(soilMoisturePin, INPUT);
@@ -278,6 +472,9 @@ void loop() {
     savePumpSettings();
     Serial.printf("Settings saved: duration=%dms watering delay=%dmin threshold=%d%%\n",
                   pumpDuration, wateringDelayMinutes, moistureThreshold);
+  }
+  if (logDirty) {
+    saveLog();  // times filled in after the phone sent the clock
   }
 
   unsigned long sum = 0;
@@ -321,7 +518,7 @@ void loop() {
       sendStatus("Manual watering refused: reservoir is empty.");
     } else {
       sendStatus("Manual watering: pump on.", false);
-      runPump();
+      runPump(true);
       sendStatus("Manual watering: done.");
     }
   }
@@ -333,7 +530,7 @@ void loop() {
       sendStatus("Automatic watering delayed: cooldown active.");
     } else {
       sendStatus("Soil is dry. Activating pump.", false);
-      runPump();
+      runPump(false);
     }
   }
 }
