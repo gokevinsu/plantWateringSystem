@@ -315,10 +315,10 @@ void loop() {
 
   if (waterRequested) {
     waterRequested = false;
+    // Manual watering is a deliberate request, so it ignores the cooldown.
+    // It still refuses an empty reservoir so the pump can't run dry.
     if (resevoirEmpty) {
       sendStatus("Manual watering refused: reservoir is empty.");
-    } else if (wateringCooldownActive()) {
-      sendStatus("Manual watering refused: cooldown active.");
     } else {
       sendStatus("Manual watering: pump on.", false);
       runPump();
