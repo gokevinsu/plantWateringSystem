@@ -25,6 +25,7 @@ class PlantViewModel(app: Application) : AndroidViewModel(app) {
     fun clearError() = ble.clearError()
 
     fun setPumpDuration(ms: Int) = launchBle { ble.setPumpDuration(ms) }
+    fun setWateringDelay(minutes: Int) = launchBle { ble.setWateringDelay(minutes) }
     fun setThreshold(percent: Int) = launchBle { ble.setThreshold(percent) }
     fun waterNow() = launchBle { ble.waterNow() }
 

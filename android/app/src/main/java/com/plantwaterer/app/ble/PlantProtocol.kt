@@ -13,10 +13,10 @@ object PlantUuids {
     val MOISTURE: UUID = UUID.fromString("e3b68641-406e-4f5f-9073-bc6bfaa8f5c1")
     /** read, notify: [uint8 percent, uint8 empty flag] */
     val RESERVOIR: UUID = UUID.fromString("e3518104-13de-4e01-8aad-20cbe0c47ebb")
-    /** read, write: uint16 little-endian, 0-4095 */
-    val PUMP_SPEED: UUID = UUID.fromString("17fe0d80-887b-4e3a-b1b4-7c23538ec179")
     /** read, write: uint32 little-endian, milliseconds */
     val PUMP_DURATION: UUID = UUID.fromString("fc46f71f-5344-4181-92f1-68b115aaf85d")
+    /** read, write: uint32 little-endian, minutes */
+    val WATERING_DELAY: UUID = UUID.fromString("b615f330-4e75-4aad-bd07-d9f494c9f5a1")
     /** read, write: uint8 percent */
     val THRESHOLD: UUID = UUID.fromString("a1800d6a-251c-4669-a292-e808e0340ed3")
     /** write: any byte triggers a manual watering */
@@ -29,8 +29,9 @@ object PlantUuids {
 }
 
 object PlantLimits {
-    const val MAX_PUMP_SPEED = 4095
     const val MAX_PUMP_DURATION_MS = 30_000
+    const val DEFAULT_WATERING_DELAY_MINUTES = 1
+    const val MAX_WATERING_DELAY_MINUTES = 1_440
 }
 
 /** Encodes [value] as [size] little-endian bytes (the order the ESP32 expects). */

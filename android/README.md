@@ -10,7 +10,7 @@ Kotlin + Jetpack Compose app that controls the ESP32 plant waterer over Bluetoot
 
 ## Layout
 
-- `ble/PlantProtocol.kt`: UUIDs and byte encoding. Must match the `#define`s in `../plantWateringSystem.ino`.
+- `ble/PlantProtocol.kt`: UUIDs and byte encoding. Must match the `#define`s in `../plantWateringSystem.ino`. The delay between waterings defaults to 1 minute and is adjustable from 0 to 1,440 minutes in 1-minute increments; 0 disables the cooldown.
 - `ble/PlantBleClient.kt`: scanning, connecting, and a queue so only one GATT operation runs at a time.
 - `PlantViewModel.kt`: glue between the BLE client and the UI.
 - `ui/PlantApp.kt`: permission prompt, scan list, and dashboard (gauges, Water now, settings sliders, activity log).

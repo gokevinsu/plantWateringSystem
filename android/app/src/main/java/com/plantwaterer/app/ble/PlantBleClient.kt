@@ -50,6 +50,7 @@ data class PlantState(
     val reservoirPercent: Int? = null,
     val reservoirEmpty: Boolean = false,
     val pumpDurationMs: Int? = null,
+    val wateringDelayMinutes: Int? = null,
     val threshold: Int? = null,
     /** Waterings seen while connected, newest first. Kept in memory only. */
     val wateringLog: List<WateringEvent> = emptyList(),
@@ -185,6 +186,11 @@ class PlantBleClient(context: Context) {
         leBytes(ms.coerceIn(0, PlantLimits.MAX_PUMP_DURATION_MS).toLong(), 4),
     )
 
+    suspend fun setWateringDelay(minutes: Int) = writeSetting(
+        PlantUuids.WATERING_DELAY,
+        leBytes(minutes.coerceIn(0, PlantLimits.MAX_WATERING_DELAY_MINUTES).toLong(), 4),
+    )
+
     suspend fun setThreshold(percent: Int) = writeSetting(
         PlantUuids.THRESHOLD,
         leBytes(percent.coerceIn(0, 100).toLong(), 1),
@@ -266,7 +272,7 @@ class PlantBleClient(context: Context) {
             // STATUS isn't read here: its stored value is an old message, not a new event.
             for (uuid in listOf(
                 PlantUuids.MOISTURE, PlantUuids.RESERVOIR,
-                PlantUuids.PUMP_DURATION, PlantUuids.THRESHOLD,
+                PlantUuids.PUMP_DURATION, PlantUuids.WATERING_DELAY, PlantUuids.THRESHOLD,
             )) {
                 val c = service.getCharacteristic(uuid) ?: continue
                 runOp { g.readCharacteristic(c) }?.let { handleValue(uuid, it) }
@@ -292,6 +298,8 @@ class PlantBleClient(context: Context) {
                 }
             }
             PlantUuids.PUMP_DURATION -> _state.update { it.copy(pumpDurationMs = v.leUInt().toInt()) }
+            PlantUuids.WATERING_DELAY ->
+                _state.update { it.copy(wateringDelayMinutes = v.leUInt().toInt()) }
             PlantUuids.THRESHOLD -> _state.update { it.copy(threshold = v.leUInt().toInt()) }
             PlantUuids.STATUS -> {
                 // Only pump runs go in the history. Prefixes are kept under 20

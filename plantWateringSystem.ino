@@ -22,8 +22,10 @@ bool resevoirEmpty = false;
 // and read in loop(), so they are marked volatile.
 volatile int moistureThreshold = 30;
 volatile int pumpDuration = 0;   // milliseconds
+volatile int wateringDelayMinutes = 1;
 
 const int maxPumpDuration = 30000;  // safety cap: 30 s per watering
+const int maxWateringDelayMinutes = 1440;
 
 // Flags set by BLE callbacks and handled in loop(). Callbacks run in the BLE
 // task, so they only set flags; slow work (NVS writes, running the pump)
@@ -31,6 +33,8 @@ const int maxPumpDuration = 30000;  // safety cap: 30 s per watering
 volatile bool settingsDirty = false;
 volatile bool waterRequested = false;
 volatile bool deviceConnected = false;
+unsigned long lastWateringMillis = 0;
+bool hasWatered = false;
 
 // ---- BLE UUIDs (the phone app must use the same ones) ----
 #define DEVICE_NAME          "PlantWaterer"
@@ -38,6 +42,7 @@ volatile bool deviceConnected = false;
 #define MOISTURE_UUID        "e3b68641-406e-4f5f-9073-bc6bfaa8f5c1"  // read, notify: uint8 percent
 #define RESERVOIR_UUID       "e3518104-13de-4e01-8aad-20cbe0c47ebb"  // read, notify: [uint8 percent, uint8 empty]
 #define PUMP_DURATION_UUID   "fc46f71f-5344-4181-92f1-68b115aaf85d"  // read, write: uint32 LE, ms
+#define WATERING_DELAY_UUID  "b615f330-4e75-4aad-bd07-d9f494c9f5a1"  // read, write: uint32 LE, minutes
 #define THRESHOLD_UUID       "a1800d6a-251c-4669-a292-e808e0340ed3"  // read, write: uint8 percent
 #define WATER_NOW_UUID       "c8f1c636-e025-4a59-9489-f47e2c658d7d"  // write: any byte
 #define STATUS_UUID          "0a7c8a2f-309f-4aea-b357-2a43a49ca312"  // read, notify: UTF-8 text
@@ -46,6 +51,7 @@ BLEServer *bleServer = nullptr;
 BLECharacteristic *moistureChar = nullptr;
 BLECharacteristic *reservoirChar = nullptr;
 BLECharacteristic *pumpDurationChar = nullptr;
+BLECharacteristic *wateringDelayChar = nullptr;
 BLECharacteristic *thresholdChar = nullptr;
 BLECharacteristic *waterNowChar = nullptr;
 BLECharacteristic *statusChar = nullptr;
@@ -58,6 +64,7 @@ void savePumpSettings() {
   Preferences preferences;
   preferences.begin("pumpSettings", false);
   preferences.putInt("duration", pumpDuration);
+  preferences.putInt("wateringDelay", wateringDelayMinutes);
   preferences.putInt("threshold", moistureThreshold);
   preferences.end();
 }
@@ -66,6 +73,7 @@ void loadPumpSettings() {
   Preferences preferences;
   preferences.begin("pumpSettings", false);
   pumpDuration = preferences.getInt("duration", 3000);
+  wateringDelayMinutes = constrain(preferences.getInt("wateringDelay", 1), 0, maxWateringDelayMinutes);
   moistureThreshold = preferences.getInt("threshold", 20);
   preferences.end();
 }
@@ -129,6 +137,16 @@ class PumpDurationCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+class WateringDelayCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    uint32_t v;
+    if (!readUint(c, v)) return;
+    wateringDelayMinutes = (int)min(v, (uint32_t)maxWateringDelayMinutes);
+    setUint32(c, wateringDelayMinutes);
+    settingsDirty = true;
+  }
+};
+
 class ThresholdCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) override {
     uint32_t v;
@@ -181,6 +199,11 @@ void setupBLE() {
   addUserDescription(pumpDurationChar, "Pump Duration");
   pumpDurationChar->setCallbacks(new PumpDurationCallbacks());
 
+  wateringDelayChar = service->createCharacteristic(WATERING_DELAY_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  addUserDescription(wateringDelayChar, "Delay Between Waterings");
+  wateringDelayChar->setCallbacks(new WateringDelayCallbacks());
+
   thresholdChar = service->createCharacteristic(THRESHOLD_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
   addUserDescription(thresholdChar, "Moisture Threshold");
@@ -196,6 +219,7 @@ void setupBLE() {
   uint8_t res[2] = { 0, 0 };
   reservoirChar->setValue(res, sizeof(res));
   setUint32(pumpDurationChar, pumpDuration);
+  setUint32(wateringDelayChar, wateringDelayMinutes);
   setUint8(thresholdChar, moistureThreshold);
   const char *ready = "ready";
   statusChar->setValue((uint8_t *)ready, strlen(ready));
@@ -213,6 +237,13 @@ void runPump() {
   digitalWrite(pumpPin, HIGH);
   delay(pumpDuration);
   digitalWrite(pumpPin, LOW);
+  lastWateringMillis = millis();
+  hasWatered = true;
+}
+
+bool wateringCooldownActive() {
+  const uint32_t delayMs = (uint32_t)wateringDelayMinutes * 60UL * 1000UL;
+  return hasWatered && (uint32_t)(millis() - lastWateringMillis) < delayMs;
 }
 
 void publishSensorValues() {
@@ -245,8 +276,8 @@ void loop() {
   if (settingsDirty) {
     settingsDirty = false;
     savePumpSettings();
-    Serial.printf("Settings saved: duration=%dms threshold=%d%%\n",
-                  pumpDuration, moistureThreshold);
+    Serial.printf("Settings saved: duration=%dms watering delay=%dmin threshold=%d%%\n",
+                  pumpDuration, wateringDelayMinutes, moistureThreshold);
   }
 
   unsigned long sum = 0;
@@ -286,6 +317,8 @@ void loop() {
     waterRequested = false;
     if (resevoirEmpty) {
       sendStatus("Manual watering refused: reservoir is empty.");
+    } else if (wateringCooldownActive()) {
+      sendStatus("Manual watering refused: cooldown active.");
     } else {
       sendStatus("Manual watering: pump on.", false);
       runPump();
@@ -293,11 +326,14 @@ void loop() {
     }
   }
 
-  if(moisturePercent < moistureThreshold && !resevoirEmpty) {
-    sendStatus("Soil is dry. Activating pump.", false);
-    runPump();
-  }
-  if (moisturePercent < moistureThreshold && resevoirEmpty) {
-    sendStatus("Soil is dry but reservoir is empty. Cannot activate pump.");
+  if (moisturePercent < moistureThreshold) {
+    if (resevoirEmpty) {
+      sendStatus("Soil is dry but reservoir is empty. Cannot activate pump.");
+    } else if (wateringCooldownActive()) {
+      sendStatus("Automatic watering delayed: cooldown active.");
+    } else {
+      sendStatus("Soil is dry. Activating pump.", false);
+      runPump();
+    }
   }
 }

@@ -105,6 +105,7 @@ fun PlantApp(vm: PlantViewModel = viewModel()) {
                     onDisconnect = vm::disconnect,
                     onWaterNow = vm::waterNow,
                     onPumpDuration = vm::setPumpDuration,
+                    onWateringDelay = vm::setWateringDelay,
                     onThreshold = vm::setThreshold,
                 )
             }
@@ -177,6 +178,7 @@ private fun DashboardScreen(
     onDisconnect: () -> Unit,
     onWaterNow: () -> Unit,
     onPumpDuration: (Int) -> Unit,
+    onWateringDelay: (Int) -> Unit,
     onThreshold: (Int) -> Unit,
 ) {
     Column(
@@ -221,6 +223,14 @@ private fun DashboardScreen(
             onCommit = { onPumpDuration((it * 1000).roundToInt()) },
         )
         SettingSlider(
+            label = "Delay between waterings",
+            value = state.wateringDelayMinutes?.toFloat(),
+            range = 0f..PlantLimits.MAX_WATERING_DELAY_MINUTES.toFloat(),
+            steps = PlantLimits.MAX_WATERING_DELAY_MINUTES - 1,
+            display = ::formatWateringDelay,
+            onCommit = { onWateringDelay(it.roundToInt()) },
+        )
+        SettingSlider(
             label = "Water when moisture is below",
             value = state.threshold?.toFloat(),
             range = 0f..100f,
@@ -234,6 +244,17 @@ private fun DashboardScreen(
             Text("Watering history (${state.wateringLog.size})")
         }
         if (showHistory) WateringHistoryDialog(state.wateringLog, onDismiss = { showHistory = false })
+    }
+}
+
+private fun formatWateringDelay(minutes: Float): String {
+    val wholeMinutes = minutes.roundToInt()
+    val hours = wholeMinutes / 60
+    val remainingMinutes = wholeMinutes % 60
+    return when {
+        hours == 0 -> "$remainingMinutes min"
+        remainingMinutes == 0 -> "$hours h"
+        else -> "$hours h $remainingMinutes min"
     }
 }
 
