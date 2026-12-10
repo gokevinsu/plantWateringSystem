@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A water droplet with a sprout growing inside it. Everything sits inside the
+     66dp adaptive-icon safe zone (21..87). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Droplet -->
+    <path android:pathData="M54,25 C54,25 35,46 35,62 A19,19 0,0 0,73 62 C73,46 54,25 54,25 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54" android:startY="25"
+                android:endX="54" android:endY="81">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="1" android:color="#FFD9F4FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Highlight -->
+    <path
+        android:pathData="M41.5,61 Q41.5,51 47.5,42.5"
+        android:strokeColor="#FF9BD9F2"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round" />
+    <!-- Soil -->
+    <path
+        android:pathData="M45,74.5 Q54,71 63,74.5"
+        android:strokeColor="#FF7A5236"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round" />
+    <!-- Stem -->
+    <path
+        android:pathData="M54,73 L54,55"
+        android:strokeColor="#FF1E8A4C"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round" />
+    <!-- Left leaf -->
+    <path
+        android:fillColor="#FF2DB36A"
+        android:pathData="M54,63 C47.5,63 43,58.5 43,52 C49.5,52 54,56.5 54,63 Z" />
+    <!-- Right leaf -->
+    <path
+        android:fillColor="#FF1E8A4C"
+        android:pathData="M54,57 C54,49.5 59,44.5 66.5,44.5 C66.5,52 61.5,57 54,57 Z" />
+</vector>
