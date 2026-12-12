@@ -4,6 +4,9 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <BLEDescriptor.h>
+#include <WiFi.h>
+#include <time.h>
+#include "secrets.h"
 
 const uint8_t triggerPin = 5;
 const uint8_t echoPin = 6;
@@ -26,6 +29,8 @@ volatile int wateringDelayMinutes = 1;
 
 const int maxPumpDuration = 30000;  // safety cap: 30 s per watering
 const int maxWateringDelayMinutes = 1440;
+const unsigned long wifiConnectTimeoutMs = 15000;
+const unsigned long ntpSyncTimeoutMs = 15000;
 
 // Flags set by BLE callbacks and handled in loop(). Callbacks run in the BLE
 // task, so they only set flags; slow work (NVS writes, running the pump)
@@ -46,7 +51,6 @@ bool hasWatered = false;
 #define THRESHOLD_UUID       "a1800d6a-251c-4669-a292-e808e0340ed3"  // read, write: uint8 percent
 #define WATER_NOW_UUID       "c8f1c636-e025-4a59-9489-f47e2c658d7d"  // write: any byte
 #define STATUS_UUID          "0a7c8a2f-309f-4aea-b357-2a43a49ca312"  // read, notify: UTF-8 text
-#define TIME_UUID            "700558aa-c4d5-4b81-9b21-e2fc0b396f95"  // write: uint32 LE, Unix time (s, UTC)
 #define HISTORY_UUID         "29f59b4c-20ac-4315-ad3b-5d6cc07f5a34"  // write: [uint32 fromSeq, uint8 max]; read: [uint32 logId] + records
 #define HISTORY_SEQ_UUID     "068a1b10-07bb-4288-9267-9622d23dd19d"  // read, notify: uint32 seq of newest record
 
@@ -58,7 +62,6 @@ BLECharacteristic *wateringDelayChar = nullptr;
 BLECharacteristic *thresholdChar = nullptr;
 BLECharacteristic *waterNowChar = nullptr;
 BLECharacteristic *statusChar = nullptr;
-BLECharacteristic *timeChar = nullptr;
 BLECharacteristic *historyChar = nullptr;
 BLECharacteristic *historySeqChar = nullptr;
 
@@ -125,10 +128,9 @@ void sendStatus(const char *msg, bool dedupe = true) {
 // Every pump run is recorded and kept in flash, so the phone app can download
 // the full history even for waterings that happened while it was away.
 //
-// The ESP32 has no real-time clock. The app sends the phone's time on every
-// connect; until then a record's time is unknown (0). When the time arrives,
-// records from earlier in the same power-up get their time filled in from
-// millis(). Records from before a reboot that never got a time stay unknown.
+// The ESP32 has no real-time clock. Startup NTP sets its clock when available;
+// otherwise watering records retain a zero timestamp, which the app displays
+// as unknown. Records from before a reboot that never got a time stay unknown.
 
 struct __attribute__((packed)) WateringRecord {
   uint32_t seq;         // 1, 2, 3, ... never reused
@@ -206,6 +208,60 @@ uint32_t currentUnixTime() {
   return t;
 }
 
+void setSyncedTime(uint32_t unixTime, uint32_t nowMillis) {
+  portENTER_CRITICAL(&logLock);
+  syncUnixTime = unixTime;
+  syncMillis = nowMillis;
+  timeSynced = true;
+  for (int i = 0; i < logCount; i++) {
+    WateringRecord &r = wateringLog[i];
+    if (r.unixTime == 0 && r.bootId == bootId) {
+      r.unixTime = unixTime - (nowMillis - r.bootMillis) / 1000;
+      logDirty = true;
+    }
+  }
+  portEXIT_CRITICAL(&logLock);
+}
+
+void syncTimeFromWifi() {
+  Serial.printf("Connecting to Wi-Fi '%s' for time sync", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  unsigned long started = millis();
+  while (WiFi.status() != WL_CONNECTED &&
+         (uint32_t)(millis() - started) < wifiConnectTimeoutMs) {
+    delay(250);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWi-Fi connected; waiting for NTP time.");
+    configTzTime("PST8PDT,M3.2.0/2,M11.1.0/2", "pool.ntp.org", "time.nist.gov");
+
+    started = millis();
+    time_t now = time(nullptr);
+    while (now < 1600000000 &&
+           (uint32_t)(millis() - started) < ntpSyncTimeoutMs) {
+      delay(250);
+      now = time(nullptr);
+    }
+
+    if (now >= 1600000000) {
+      setSyncedTime((uint32_t)now, millis());
+      Serial.printf("Clock synchronized: %lu\n", (unsigned long)now);
+    } else {
+      Serial.println("NTP time sync timed out; watering times will be unknown.");
+    }
+  } else {
+    Serial.println("\nWi-Fi connection timed out; watering times will be unknown.");
+  }
+
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  Serial.println("Wi-Fi turned off.");
+}
+
 void recordWatering(bool manual, int durationMs, uint32_t startMillis, uint32_t startUnixTime) {
   WateringRecord r = {};
   r.unixTime = startUnixTime;
@@ -275,27 +331,6 @@ class ThresholdCallbacks : public BLECharacteristicCallbacks {
 class WaterNowCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) override {
     waterRequested = true;
-  }
-};
-
-class TimeCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *c) override {
-    uint32_t t;
-    if (!readUint(c, t) || t < 1600000000UL) return;  // ignore obviously wrong clocks
-    uint32_t now = millis();
-    portENTER_CRITICAL(&logLock);
-    syncUnixTime = t;
-    syncMillis = now;
-    timeSynced = true;
-    // Fill in the time for waterings earlier in this power-up.
-    for (int i = 0; i < logCount; i++) {
-      WateringRecord &r = wateringLog[i];
-      if (r.unixTime == 0 && r.bootId == bootId) {
-        r.unixTime = t - (now - r.bootMillis) / 1000;
-        logDirty = true;
-      }
-    }
-    portEXIT_CRITICAL(&logLock);
   }
 };
 
@@ -390,10 +425,6 @@ void setupBLE() {
   addUserDescription(waterNowChar, "Water Now");
   waterNowChar->setCallbacks(new WaterNowCallbacks());
 
-  timeChar = service->createCharacteristic(TIME_UUID, BLECharacteristic::PROPERTY_WRITE);
-  addUserDescription(timeChar, "Current Time");
-  timeChar->setCallbacks(new TimeCallbacks());
-
   historyChar = service->createCharacteristic(HISTORY_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
   addUserDescription(historyChar, "Watering History");
@@ -454,10 +485,33 @@ void publishSensorValues() {
   }
 }
 
+void printCurrentTime() {
+  uint32_t unixTime = currentUnixTime();
+  if (unixTime == 0) {
+    Serial.print("unknown");
+    return;
+  }
+
+  time_t rawTime = unixTime;
+  struct tm pacificTime;
+  if (localtime_r(&rawTime, &pacificTime) == nullptr) {
+    Serial.print("unknown");
+    return;
+  }
+
+  char formattedTime[24];
+  if (strftime(formattedTime, sizeof(formattedTime), "%Y-%m-%d %H:%M:%S %Z", &pacificTime) == 0) {
+    Serial.print("unknown");
+    return;
+  }
+  Serial.print(formattedTime);
+}
+
 void setup() {
   Serial.begin(115200);
   loadPumpSettings();
   loadLog();
+  syncTimeFromWifi();
   pinMode(triggerPin, OUTPUT);
   pinMode(echoPin, INPUT);
   pinMode(soilMoisturePin, INPUT);
@@ -474,7 +528,7 @@ void loop() {
                   pumpDuration, wateringDelayMinutes, moistureThreshold);
   }
   if (logDirty) {
-    saveLog();  // times filled in after the phone sent the clock
+    saveLog();  // persist any records updated after time synchronization
   }
 
   unsigned long sum = 0;
@@ -505,6 +559,8 @@ void loop() {
   Serial.print(" | Reservoir: ");
   Serial.print(resevoirPercent);
   Serial.print("%");
+  Serial.print(" | Time: ");
+  printCurrentTime();
   if (resevoirEmpty) {
     Serial.print(" | Reservoir is empty");
   }

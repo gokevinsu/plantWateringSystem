@@ -273,10 +273,6 @@ class PlantBleClient(context: Context) {
             return
         }
         try {
-            // Give the ESP32 the time first so it can date waterings (it has no clock).
-            service.getCharacteristic(PlantUuids.TIME)?.let { c ->
-                runOp { writeCharacteristic(g, c, leBytes(System.currentTimeMillis() / 1000, 4)) }
-            }
             for (uuid in listOf(
                 PlantUuids.MOISTURE, PlantUuids.RESERVOIR, PlantUuids.STATUS, PlantUuids.HISTORY_SEQ,
             )) {
