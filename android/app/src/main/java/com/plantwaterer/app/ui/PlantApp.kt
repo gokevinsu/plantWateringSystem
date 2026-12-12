@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -29,6 +31,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -42,6 +45,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -222,13 +227,9 @@ private fun DashboardScreen(
             display = { "%.1f s".format(it) },
             onCommit = { onPumpDuration((it * 1000).roundToInt()) },
         )
-        SettingSlider(
-            label = "Delay between waterings",
-            value = state.wateringDelayMinutes?.toFloat(),
-            range = 0f..PlantLimits.MAX_WATERING_DELAY_MINUTES.toFloat(),
-            steps = PlantLimits.MAX_WATERING_DELAY_MINUTES - 1,
-            display = ::formatWateringDelay,
-            onCommit = { onWateringDelay(it.roundToInt()) },
+        WateringDelayField(
+            value = state.wateringDelayMinutes,
+            onApply = onWateringDelay,
         )
         SettingSlider(
             label = "Water when moisture is below",
@@ -247,14 +248,33 @@ private fun DashboardScreen(
     }
 }
 
-private fun formatWateringDelay(minutes: Float): String {
-    val wholeMinutes = minutes.roundToInt()
-    val hours = wholeMinutes / 60
-    val remainingMinutes = wholeMinutes % 60
-    return when {
-        hours == 0 -> "$remainingMinutes min"
-        remainingMinutes == 0 -> "$hours h"
-        else -> "$hours h $remainingMinutes min"
+@Composable
+private fun WateringDelayField(value: Int?, onApply: (Int) -> Unit) {
+    var input by remember(value) { mutableStateOf(value?.toString().orEmpty()) }
+    val minutes = input.toIntOrNull()
+    val validMinutes = minutes?.takeIf { it in 0..PlantLimits.MAX_WATERING_DELAY_MINUTES }
+
+    Column {
+        OutlinedTextField(
+            value = input,
+            onValueChange = { input = it.filter(Char::isDigit) },
+            label = { Text("Delay between waterings (minutes)") },
+            supportingText = { Text("Enter 0–${PlantLimits.MAX_WATERING_DELAY_MINUTES}; 0 disables the cooldown.") },
+            keyboardActions = KeyboardActions(onDone = { validMinutes?.let(onApply) }),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Done,
+            ),
+            enabled = value != null,
+            singleLine = true,
+            isError = input.isNotEmpty() && validMinutes == null,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(
+            onClick = { validMinutes?.let(onApply) },
+            enabled = value != null && validMinutes != null && validMinutes != value,
+            modifier = Modifier.align(Alignment.End),
+        ) { Text("Apply") }
     }
 }
 
